@@ -1,0 +1,14 @@
+#include <dt-bindings/zmk/keys.h>
+#include <behaviors.dtsi>
+#include <dt-bindings/zmk/kscan_mock.h>
+#include "../behavior_keymap.dtsi"
+
+/* J held 450 ms (past the 400 ms timeout), then I -> Shift+I (one-hand capital) */
+&kscan {
+    events = <
+        ZMK_MOCK_PRESS(0,2,450) // J
+        ZMK_MOCK_PRESS(1,2,10) // I
+        ZMK_MOCK_RELEASE(1,2,10) // I
+        ZMK_MOCK_RELEASE(0,2,10) // J
+    >;
+};

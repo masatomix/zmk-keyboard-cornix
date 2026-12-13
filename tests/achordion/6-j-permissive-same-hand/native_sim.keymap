@@ -1,0 +1,14 @@
+#include <dt-bindings/zmk/keys.h>
+#include <behaviors.dtsi>
+#include <dt-bindings/zmk/kscan_mock.h>
+#include "../behavior_keymap.dtsi"
+
+/* J held, I (same hand) pressed and released within 170 ms, J released after -> ji (permissive hold, same hand = tap) */
+&kscan {
+    events = <
+        ZMK_MOCK_PRESS(0,2,50) // J
+        ZMK_MOCK_PRESS(1,2,50) // I
+        ZMK_MOCK_RELEASE(1,2,10) // I
+        ZMK_MOCK_RELEASE(0,2,10) // J
+    >;
+};

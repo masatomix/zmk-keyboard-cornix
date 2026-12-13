@@ -1,0 +1,14 @@
+#include <dt-bindings/zmk/keys.h>
+#include <behaviors.dtsi>
+#include <dt-bindings/zmk/kscan_mock.h>
+#include "../behavior_keymap.dtsi"
+
+/* F held 200 ms (past 170), A tapped quickly -> fa (A is a hold-tap: wait for it; it was tapped, same hand = tap). Eager LShift released first */
+&kscan {
+    events = <
+        ZMK_MOCK_PRESS(0,0,200) // F
+        ZMK_MOCK_PRESS(1,1,50) // A
+        ZMK_MOCK_RELEASE(1,1,10) // A
+        ZMK_MOCK_RELEASE(0,0,10) // F
+    >;
+};

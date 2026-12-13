@@ -1,0 +1,14 @@
+#include <dt-bindings/zmk/keys.h>
+#include <behaviors.dtsi>
+#include <dt-bindings/zmk/kscan_mock.h>
+#include "../behavior_keymap.dtsi"
+
+/* A held 400 ms (past 300), then I (other hand) -> GUI+I, GUI pressed only when I comes (not eager) */
+&kscan {
+    events = <
+        ZMK_MOCK_PRESS(1,1,400) // A
+        ZMK_MOCK_PRESS(1,2,10) // I
+        ZMK_MOCK_RELEASE(1,2,10) // I
+        ZMK_MOCK_RELEASE(1,1,10) // A
+    >;
+};

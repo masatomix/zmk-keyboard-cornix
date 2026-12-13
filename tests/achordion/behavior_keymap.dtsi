@@ -1,0 +1,88 @@
+/*
+ * Tests for patches/0001-hold-tap-achordion.patch (keyball39_dash).
+ * Same hold-tap settings as config/keyball39_dash.keymap, on 8 keys:
+ *
+ *   left hand                         right hand
+ *   0 &hsl LSHFT F   1 &hml LCTRL D   2 &hsr RSHFT J   3 &hmr RCTRL K
+ *   4 &kp E          5 &hgl LGUI A    6 &kp I          7 &kp U
+ *
+ * Expected output = what the wired Keyball39 QMK keymap (keyball39:masatomix, Achordion) sends.
+ * ZMK_MOCK_PRESS(row, col, ms): ms = wait after this event.
+ */
+#include <dt-bindings/zmk/keys.h>
+#include <behaviors.dtsi>
+#include <dt-bindings/zmk/kscan_mock.h>
+
+#define KEYS_L 0 1 4 5
+#define KEYS_R 2 3 6 7
+
+&kscan {
+    rows = <2>;
+    columns = <4>;
+};
+
+/ {
+    behaviors {
+        hml: hm_left {
+            compatible = "zmk,behavior-hold-tap";
+            #binding-cells = <2>;
+            flavor = "tap-preferred";
+            tapping-term-ms = <250>;
+            quick-tap-ms = <120>;
+            achordion-timeout-ms = <1000>;
+            bindings = <&kp>, <&kp>;
+            hold-trigger-key-positions = <KEYS_R>;
+        };
+        hmr: hm_right {
+            compatible = "zmk,behavior-hold-tap";
+            #binding-cells = <2>;
+            flavor = "tap-preferred";
+            tapping-term-ms = <250>;
+            quick-tap-ms = <120>;
+            achordion-timeout-ms = <1000>;
+            bindings = <&kp>, <&kp>;
+            hold-trigger-key-positions = <KEYS_L>;
+        };
+        hsl: hm_shift_left {
+            compatible = "zmk,behavior-hold-tap";
+            #binding-cells = <2>;
+            flavor = "balanced";
+            tapping-term-ms = <170>;
+            quick-tap-ms = <120>;
+            achordion-timeout-ms = <400>;
+            bindings = <&kp>, <&kp>;
+            hold-trigger-key-positions = <KEYS_R>;
+        };
+        hsr: hm_shift_right {
+            compatible = "zmk,behavior-hold-tap";
+            #binding-cells = <2>;
+            flavor = "balanced";
+            tapping-term-ms = <170>;
+            quick-tap-ms = <120>;
+            achordion-timeout-ms = <400>;
+            bindings = <&kp>, <&kp>;
+            hold-trigger-key-positions = <KEYS_L>;
+        };
+        hgl: hm_gui_left {
+            compatible = "zmk,behavior-hold-tap";
+            #binding-cells = <2>;
+            flavor = "tap-preferred";
+            tapping-term-ms = <300>;
+            quick-tap-ms = <120>;
+            achordion-timeout-ms = <1000>;
+            bindings = <&kp>, <&kp>;
+            hold-trigger-key-positions = <KEYS_R>;
+        };
+    };
+
+    keymap {
+        compatible = "zmk,keymap";
+
+        default_layer {
+            bindings = <
+                &hsl LSHFT F   &hml LCTRL D   &hsr RSHFT J   &hmr RCTRL K
+                &kp E          &hgl LGUI A    &kp I          &kp U
+            >;
+        };
+    };
+};
