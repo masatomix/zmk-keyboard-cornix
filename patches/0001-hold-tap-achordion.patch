@@ -1,0 +1,507 @@
+diff --git a/app/dts/bindings/behaviors/zmk,behavior-hold-tap.yaml b/app/dts/bindings/behaviors/zmk,behavior-hold-tap.yaml
+index 76f14d1..65322cc 100644
+--- a/app/dts/bindings/behaviors/zmk,behavior-hold-tap.yaml
++++ b/app/dts/bindings/behaviors/zmk,behavior-hold-tap.yaml
+@@ -49,3 +49,11 @@ properties:
+     default: []
+   hold-trigger-on-release:
+     type: boolean
++  achordion-timeout-ms:
++    type: int
++    default: 0
++    description: |
++      keyball39_dash patch. >0 enables Achordion (QMK getreuer/achordion): once the tapping term
++      (or a balanced/permissive hold) would make this key a hold, the next key decides it:
++      hold-trigger-key-positions = hold, any other key = tap, nothing within this many ms of the
++      press = hold. Shift / Ctrl holds are applied eagerly while waiting.
+diff --git a/app/src/behaviors/behavior_hold_tap.c b/app/src/behaviors/behavior_hold_tap.c
+index 97bb464..484bfa5 100644
+--- a/app/src/behaviors/behavior_hold_tap.c
++++ b/app/src/behaviors/behavior_hold_tap.c
+@@ -17,6 +17,7 @@
+ #include <zmk/events/position_state_changed.h>
+ #include <zmk/events/keycode_state_changed.h>
+ #include <zmk/behavior.h>
++#include <zmk/keymap.h>
+ 
+ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
+ 
+@@ -62,10 +63,21 @@ struct behavior_hold_tap_config {
+     bool hold_while_undecided_linger;
+     bool retro_tap;
+     bool hold_trigger_on_release;
++    // keyball39_dash: Achordion (QMK getreuer/achordion as used by keyball39:masatomix).
++    // 0 = off (stock ZMK behaviour). See the comment above decide_achordion().
++    int achordion_timeout_ms;
+     int32_t hold_trigger_key_positions_len;
+     int32_t hold_trigger_key_positions[];
+ };
+ 
++// keyball39_dash: Achordion mode of one pressed hold-tap.
++enum achordion_mode {
++    ACH_OFF,   // achordion-timeout-ms = 0: stock ZMK (incl. hold-trigger-key-positions)
++    ACH_ON,    // tracked by Achordion
++    ACH_PLAIN, // another Achordion key is held: plain flavor + tapping term, no positional rule
++               // (QMK Achordion tracks one tap-hold at a time; the others get QMK's default)
++};
++
+ struct behavior_hold_tap_data {
+ #if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_METADATA)
+     struct behavior_parameter_metadata_set set;
+@@ -88,8 +100,26 @@ struct active_hold_tap {
+ 
+     // initialized to -1, which is to be interpreted as "no other key has been pressed yet"
+     int32_t position_of_first_other_key_pressed;
++
++    // keyball39_dash: Achordion state
++    enum achordion_mode ach_mode;
++    bool ach_tracking; // QMK has settled the key as "held"; Achordion waits for the next key
++    bool ach_eager;    // eager Shift / Ctrl is pressed
++    bool ach_tap_now;  // settled as tap by Achordion: tap immediately (press + release)
++    bool ach_tap_done; // the tap was already released
++    int32_t ach_first_pos;   // first other key pressed after this key (-1 = none)
++    int64_t ach_first_ts;
++    int32_t ach_second_pos;  // second other key pressed (-1 = none)
++    int32_t ach_nested_pos;  // the next key is a hold-tap: waiting for it (-1 = none)
++    int64_t ach_nested_ts;
++    int32_t ach_nested_other_pos; // first key pressed after the nested hold-tap (-1 = none)
++    const struct behavior_hold_tap_config *ach_nested_cfg;
+ };
+ 
++// keyball39_dash: the hold-tap Achordion is tracking, from the moment it is considered held
++// until it is released (QMK achordion_state != STATE_RELEASED).
++static struct active_hold_tap *ach_owner = NULL;
++
+ // The undecided hold tap is the hold tap that needs to be decided before
+ // other keypress events can be released. While the undecided_hold_tap is
+ // not NULL, most events are captured in captured_events.
+@@ -268,12 +298,28 @@ static struct active_hold_tap *store_hold_tap(struct zmk_behavior_binding_event
+         active_hold_taps[i].param_tap = param_tap;
+         active_hold_taps[i].timestamp = event->timestamp;
+         active_hold_taps[i].position_of_first_other_key_pressed = -1;
++        active_hold_taps[i].ach_mode =
++            config->achordion_timeout_ms <= 0 ? ACH_OFF : (ach_owner ? ACH_PLAIN : ACH_ON);
++        active_hold_taps[i].ach_tracking = false;
++        active_hold_taps[i].ach_eager = false;
++        active_hold_taps[i].ach_tap_now = false;
++        active_hold_taps[i].ach_tap_done = false;
++        active_hold_taps[i].ach_first_pos = -1;
++        active_hold_taps[i].ach_first_ts = 0;
++        active_hold_taps[i].ach_second_pos = -1;
++        active_hold_taps[i].ach_nested_pos = -1;
++        active_hold_taps[i].ach_nested_ts = 0;
++        active_hold_taps[i].ach_nested_other_pos = -1;
++        active_hold_taps[i].ach_nested_cfg = NULL;
+         return &active_hold_taps[i];
+     }
+     return NULL;
+ }
+ 
+ static void clear_hold_tap(struct active_hold_tap *hold_tap) {
++    if (ach_owner == hold_tap) {
++        ach_owner = NULL;
++    }
+     hold_tap->position = ZMK_BHV_HOLD_TAP_POSITION_NOT_USED;
+     hold_tap->status = STATUS_UNDECIDED;
+     hold_tap->work_is_cancelled = false;
+@@ -462,6 +508,22 @@ static int press_binding(struct active_hold_tap *hold_tap) {
+         return 0;
+     }
+ 
++    // keyball39_dash: Achordion eager mods / immediate tap (QMK achordion.c settle_as_hold /
++    // settle_as_tap)
++    if (hold_tap->ach_eager) {
++        if (hold_tap->status == STATUS_HOLD_TIMER || hold_tap->status == STATUS_HOLD_INTERRUPT) {
++            return 0; // the eager mod already is the hold
++        }
++        release_hold_binding(hold_tap);
++        hold_tap->ach_eager = false;
++    }
++    if (hold_tap->status == STATUS_TAP && hold_tap->ach_tap_now) {
++        int ret = press_tap_binding(hold_tap);
++        release_tap_binding(hold_tap);
++        hold_tap->ach_tap_done = true;
++        return ret;
++    }
++
+     if (hold_tap->status == STATUS_HOLD_TIMER || hold_tap->status == STATUS_HOLD_INTERRUPT) {
+         if (hold_tap->config->hold_while_undecided) {
+             // the hold is already active, so we don't need to press it again
+@@ -483,6 +545,9 @@ static int release_binding(struct active_hold_tap *hold_tap) {
+     if (hold_tap->config->retro_tap && hold_tap->status == STATUS_HOLD_TIMER) {
+         return 0;
+     }
++    if (hold_tap->ach_tap_done) {
++        return 0; // keyball39_dash: the Achordion tap was released when it was decided
++    }
+ 
+     if (hold_tap->status == STATUS_HOLD_TIMER || hold_tap->status == STATUS_HOLD_INTERRUPT) {
+         return release_hold_binding(hold_tap);
+@@ -524,8 +589,254 @@ static void decide_positional_hold(struct active_hold_tap *hold_tap) {
+     hold_tap->status = STATUS_TAP;
+ }
+ 
+-static void decide_hold_tap(struct active_hold_tap *hold_tap,
+-                            enum decision_moment decision_moment) {
++/*
++ * keyball39_dash: Achordion
++ * =========================
++ * Reproduces getreuer/achordion as configured in the wired Keyball39 QMK keymap
++ * (keyball39:masatomix keymap.c achordion_timeout() / achordion_chord(), achordion.c).
++ *
++ * 1. Until QMK would settle the key as "held", the stock flavor applies:
++ *    tap-preferred = QMK default (only the tapping term), balanced = QMK PERMISSIVE_HOLD
++ *    (another key pressed and released). Released before that = tap.
++ * 2. When QMK would settle it as held (tapping term, or permissive hold), Achordion starts
++ *    tracking it (QMK achordion.c "STATE_UNSETTLED") and looks at the next key pressed:
++ *    - hold-trigger-key-positions (= the other hand)  -> hold
++ *    - any other position (= the same hand)           -> tap, sent at once (press + release)
++ *    - another hold-tap                               -> wait until QMK would settle that one:
++ *        held (its tapping term, or its permissive hold) -> hold; tapped -> same/other hand rule
++ *    - nothing before achordion-timeout-ms (from the press) -> hold
++ *    - released with no other key                     -> hold (press + release of the hold)
++ * 3. Eager mods: while tracking, Shift and Ctrl are pressed at once (QMK achordion_eager_mod()
++ *    default: not Alt / GUI), and released again if it becomes a tap.
++ * 4. One key at a time: a hold-tap pressed while another Achordion key is held gets plain QMK
++ *    behaviour (flavor + tapping term, no positional rule) (QMK: achordion_state != RELEASED).
++ * hold-trigger-on-release and the stock positional rule are not used for Achordion keys.
++ */
++static const struct behavior_driver_api behavior_hold_tap_driver_api;
++
++#if DT_NODE_HAS_STATUS(DT_NODELABEL(trans), okay)
++#define ACH_TRANS_DEV DEVICE_DT_GET(DT_NODELABEL(trans))
++#else
++#define ACH_TRANS_DEV NULL
++#endif
++
++// The hold-tap config bound at `position` on the active layers, NULL if it is not a hold-tap.
++static const struct behavior_hold_tap_config *ach_hold_tap_config_at(uint32_t position) {
++    if (position >= ZMK_KEYMAP_LEN) {
++        return NULL;
++    }
++    for (int idx = ZMK_KEYMAP_LAYERS_LEN - 1; idx >= 0; idx--) {
++        zmk_keymap_layer_id_t layer = zmk_keymap_layer_index_to_id(idx);
++        if (layer == ZMK_KEYMAP_LAYER_ID_INVAL || !zmk_keymap_layer_active(layer)) {
++            continue;
++        }
++        const struct zmk_behavior_binding *binding =
++            zmk_keymap_get_layer_binding_at_idx(layer, position);
++        if (binding == NULL || binding->behavior_dev == NULL) {
++            continue;
++        }
++        const struct device *dev = zmk_behavior_get_binding(binding->behavior_dev);
++        if (dev == NULL || (ACH_TRANS_DEV != NULL && dev == ACH_TRANS_DEV)) {
++            continue;
++        }
++        if (dev->api == &behavior_hold_tap_driver_api) {
++            return dev->config;
++        }
++        return NULL;
++    }
++    return NULL;
++}
++
++static bool ach_other_hand(const struct active_hold_tap *hold_tap, int32_t position) {
++    for (int i = 0; i < hold_tap->config->hold_trigger_key_positions_len; i++) {
++        if (hold_tap->config->hold_trigger_key_positions[i] == position) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// QMK achordion_eager_mod() default: Shift and Ctrl are eager, Alt and GUI are not.
++static bool ach_is_eager(const struct active_hold_tap *hold_tap) {
++    uint32_t usage = hold_tap->param_hold;
++    if (ZMK_HID_USAGE_PAGE(usage) != HID_USAGE_KEY) {
++        return false;
++    }
++    switch (ZMK_HID_USAGE_ID(usage)) {
++    case HID_USAGE_KEY_KEYBOARD_LEFTCONTROL:
++    case HID_USAGE_KEY_KEYBOARD_LEFTSHIFT:
++    case HID_USAGE_KEY_KEYBOARD_RIGHTCONTROL:
++    case HID_USAGE_KEY_KEYBOARD_RIGHTSHIFT:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static void ach_schedule(struct active_hold_tap *hold_tap) {
++    int64_t deadline = hold_tap->timestamp + hold_tap->config->achordion_timeout_ms;
++    if (hold_tap->ach_nested_pos != -1) {
++        int64_t nested = hold_tap->ach_nested_ts + hold_tap->ach_nested_cfg->tapping_term_ms;
++        if (nested < deadline) {
++            deadline = nested;
++        }
++    }
++    int64_t left = deadline - k_uptime_get();
++    k_work_reschedule(&hold_tap->work, left > 0 ? K_MSEC(left) : K_NO_WAIT);
++}
++
++static void ach_settle_by_hand(struct active_hold_tap *hold_tap, int32_t position) {
++    if (ach_other_hand(hold_tap, position)) {
++        hold_tap->status = STATUS_HOLD_INTERRUPT;
++    } else {
++        hold_tap->status = STATUS_TAP;
++        hold_tap->ach_tap_now = true;
++    }
++}
++
++// QMK settled the key as held: start tracking. Eager mods only when no key is waiting
++// (with a waiting key the decision is made at once).
++static void ach_start_tracking(struct active_hold_tap *hold_tap, bool eager) {
++    hold_tap->ach_tracking = true;
++    ach_owner = hold_tap;
++    if (eager && ach_is_eager(hold_tap)) {
++        LOG_DBG("%d achordion eager hold", hold_tap->position);
++        hold_tap->ach_eager = true;
++        press_hold_binding(hold_tap);
++    }
++}
++
++// The next key while tracking. `now` is the time of the event being handled.
++static void ach_next_key(struct active_hold_tap *hold_tap, int32_t position, int64_t pressed_at,
++                         int32_t pressed_after, int64_t now) {
++    const struct behavior_hold_tap_config *nested = ach_hold_tap_config_at(position);
++    if (nested == NULL) {
++        ach_settle_by_hand(hold_tap, position);
++        return;
++    }
++    LOG_DBG("%d achordion waits for hold-tap %d", hold_tap->position, position);
++    hold_tap->ach_nested_pos = position;
++    hold_tap->ach_nested_ts = pressed_at;
++    hold_tap->ach_nested_cfg = nested;
++    hold_tap->ach_nested_other_pos = pressed_after;
++    if (now >= pressed_at + nested->tapping_term_ms) {
++        hold_tap->status = STATUS_HOLD_INTERRUPT; // that hold-tap is held
++        return;
++    }
++    ach_schedule(hold_tap);
++}
++
++// Would QMK settle the waited-for hold-tap as held on this event? (QMK default / permissive hold)
++static void ach_nested_event(struct active_hold_tap *hold_tap, enum decision_moment moment,
++                             int32_t position, int64_t timestamp) {
++    const struct behavior_hold_tap_config *nested = hold_tap->ach_nested_cfg;
++    switch (moment) {
++    case HT_OTHER_KEY_DOWN:
++        if (position != hold_tap->ach_nested_pos && hold_tap->ach_nested_other_pos == -1) {
++            hold_tap->ach_nested_other_pos = position;
++        }
++        if (nested->flavor == FLAVOR_HOLD_PREFERRED ||
++            nested->flavor == FLAVOR_TAP_UNLESS_INTERRUPTED) {
++            hold_tap->status = STATUS_HOLD_INTERRUPT;
++        }
++        return;
++    case HT_OTHER_KEY_UP:
++        if (position == hold_tap->ach_nested_pos) {
++            if (timestamp < hold_tap->ach_nested_ts + nested->tapping_term_ms) {
++                ach_settle_by_hand(hold_tap, position); // it was a tap
++            } else {
++                hold_tap->status = STATUS_HOLD_INTERRUPT;
++            }
++        } else if (position == hold_tap->ach_nested_other_pos &&
++                   nested->flavor == FLAVOR_BALANCED) {
++            hold_tap->status = STATUS_HOLD_INTERRUPT; // its permissive hold
++        }
++        return;
++    default:
++        return;
++    }
++}
++
++static void decide_achordion(struct active_hold_tap *hold_tap, enum decision_moment moment,
++                             int32_t position, int64_t timestamp) {
++    const struct behavior_hold_tap_config *cfg = hold_tap->config;
++
++    switch (moment) {
++    case HT_KEY_DOWN:
++        return;
++    case HT_QUICK_TAP:
++        hold_tap->status = STATUS_TAP;
++        return;
++    case HT_KEY_UP:
++        if (!hold_tap->ach_tracking) {
++            hold_tap->status = STATUS_TAP; // released before QMK settled it as held
++        } else if (hold_tap->ach_nested_pos != -1) {
++            // released while waiting for the other hold-tap: count that one as tapped
++            ach_settle_by_hand(hold_tap, hold_tap->ach_nested_pos);
++        } else {
++            hold_tap->status = STATUS_HOLD_TIMER; // no other key: hold press + release
++        }
++        return;
++    case HT_TIMER_EVENT:
++        if (!hold_tap->ach_tracking) {
++            if (timestamp < hold_tap->timestamp + cfg->tapping_term_ms) {
++                return;
++            }
++            // tapping term: QMK settles the key as held
++            ach_start_tracking(hold_tap, hold_tap->ach_first_pos == -1);
++            if (hold_tap->ach_first_pos != -1) {
++                ach_next_key(hold_tap, hold_tap->ach_first_pos, hold_tap->ach_first_ts,
++                             hold_tap->ach_second_pos, timestamp);
++                return;
++            }
++            ach_schedule(hold_tap);
++        }
++        if (timestamp >= hold_tap->timestamp + cfg->achordion_timeout_ms) {
++            hold_tap->status = STATUS_HOLD_TIMER; // achordion timeout
++        } else if (hold_tap->ach_nested_pos != -1 &&
++                   timestamp >=
++                       hold_tap->ach_nested_ts + hold_tap->ach_nested_cfg->tapping_term_ms) {
++            hold_tap->status = STATUS_HOLD_INTERRUPT; // the other hold-tap is held
++        }
++        return;
++    case HT_OTHER_KEY_DOWN:
++        if (hold_tap->ach_first_pos == -1) {
++            hold_tap->ach_first_pos = position;
++            hold_tap->ach_first_ts = timestamp;
++        } else if (hold_tap->ach_second_pos == -1 && position != hold_tap->ach_first_pos) {
++            hold_tap->ach_second_pos = position;
++        }
++        if (!hold_tap->ach_tracking) {
++            return;
++        }
++        if (hold_tap->ach_nested_pos != -1) {
++            ach_nested_event(hold_tap, moment, position, timestamp);
++            return;
++        }
++        ach_next_key(hold_tap, position, timestamp, -1, timestamp);
++        return;
++    case HT_OTHER_KEY_UP:
++        if (!hold_tap->ach_tracking) {
++            if (cfg->flavor != FLAVOR_BALANCED || hold_tap->ach_first_pos == -1) {
++                return;
++            }
++            // permissive hold: QMK settles the key as held, then Achordion sees the first key
++            ach_start_tracking(hold_tap, false);
++            ach_next_key(hold_tap, hold_tap->ach_first_pos, hold_tap->ach_first_ts,
++                         hold_tap->ach_second_pos, timestamp);
++            if (hold_tap->status != STATUS_UNDECIDED) {
++                return;
++            }
++        }
++        if (hold_tap->ach_nested_pos != -1) {
++            ach_nested_event(hold_tap, moment, position, timestamp);
++        }
++        return;
++    }
++}
++
++static void decide_hold_tap(struct active_hold_tap *hold_tap, enum decision_moment decision_moment,
++                            int32_t position, int64_t timestamp) {
+     if (hold_tap->status != STATUS_UNDECIDED) {
+         return;
+     }
+@@ -535,6 +846,19 @@ static void decide_hold_tap(struct active_hold_tap *hold_tap,
+         return;
+     }
+ 
++    if (hold_tap->ach_mode == ACH_ON) {
++        decide_achordion(hold_tap, decision_moment, position, timestamp);
++        if (hold_tap->status == STATUS_UNDECIDED) {
++            return;
++        }
++        LOG_DBG("%d decided %s (achordion, decision moment %s)", hold_tap->position,
++                status_str(hold_tap->status), decision_moment_str(decision_moment));
++        undecided_hold_tap = NULL;
++        press_binding(hold_tap);
++        release_captured_events();
++        return;
++    }
++
+     if (hold_tap->config->hold_while_undecided && decision_moment == HT_KEY_DOWN) {
+         LOG_DBG("%d hold behavior pressed while undecided", hold_tap->position);
+         press_hold_binding(hold_tap);
+@@ -561,7 +885,9 @@ static void decide_hold_tap(struct active_hold_tap *hold_tap,
+         return;
+     }
+ 
+-    decide_positional_hold(hold_tap);
++    if (hold_tap->ach_mode == ACH_OFF) {
++        decide_positional_hold(hold_tap);
++    }
+ 
+     // Since the hold-tap has been decided, clean up undecided_hold_tap and
+     // execute the decided behavior.
+@@ -626,10 +952,10 @@ static int on_hold_tap_binding_pressed(struct zmk_behavior_binding *binding,
+     undecided_hold_tap = hold_tap;
+ 
+     if (is_quick_tap(hold_tap)) {
+-        decide_hold_tap(hold_tap, HT_QUICK_TAP);
++        decide_hold_tap(hold_tap, HT_QUICK_TAP, -1, event.timestamp);
+     }
+ 
+-    decide_hold_tap(hold_tap, HT_KEY_DOWN);
++    decide_hold_tap(hold_tap, HT_KEY_DOWN, -1, event.timestamp);
+ 
+     // if this behavior was queued we have to adjust the timer to only
+     // wait for the remaining time.
+@@ -651,13 +977,17 @@ static int on_hold_tap_binding_released(struct zmk_behavior_binding *binding,
+     // We insert a timer event before the TH_KEY_UP event to verify.
+     int work_cancel_result = k_work_cancel_delayable(&hold_tap->work);
+     if (event.timestamp > (hold_tap->timestamp + hold_tap->config->tapping_term_ms)) {
+-        decide_hold_tap(hold_tap, HT_TIMER_EVENT);
++        decide_hold_tap(hold_tap, HT_TIMER_EVENT, -1, event.timestamp);
+     }
+ 
+-    decide_hold_tap(hold_tap, HT_KEY_UP);
++    decide_hold_tap(hold_tap, HT_KEY_UP, -1, event.timestamp);
+     decide_retro_tap(hold_tap);
+     release_binding(hold_tap);
+ 
++    if (ach_owner == hold_tap) {
++        ach_owner = NULL; // keyball39_dash: Achordion stops tracking on release
++    }
++
+     if (hold_tap->config->hold_while_undecided && hold_tap->config->hold_while_undecided_linger) {
+         release_hold_binding(hold_tap);
+     }
+@@ -758,7 +1088,7 @@ static int position_state_changed_listener(const zmk_event_t *eh) {
+     // have run out.
+     if (ev->timestamp >
+         (undecided_hold_tap->timestamp + undecided_hold_tap->config->tapping_term_ms)) {
+-        decide_hold_tap(undecided_hold_tap, HT_TIMER_EVENT);
++        decide_hold_tap(undecided_hold_tap, HT_TIMER_EVENT, ev->position, ev->timestamp);
+     }
+ 
+     if (undecided_hold_tap == NULL) {
+@@ -780,7 +1110,8 @@ static int position_state_changed_listener(const zmk_event_t *eh) {
+         .data = {.position = copy_raised_zmk_position_state_changed(ev)},
+     };
+     capture_event(&capture);
+-    decide_hold_tap(undecided_hold_tap, ev->state ? HT_OTHER_KEY_DOWN : HT_OTHER_KEY_UP);
++    decide_hold_tap(undecided_hold_tap, ev->state ? HT_OTHER_KEY_DOWN : HT_OTHER_KEY_UP,
++                    ev->position, ev->timestamp);
+     return ZMK_EV_EVENT_CAPTURED;
+ }
+ 
+@@ -807,6 +1138,10 @@ static int keycode_state_changed_listener(const zmk_event_t *eh) {
+         undecided_hold_tap->status == STATUS_UNDECIDED) {
+         return ZMK_EV_EVENT_BUBBLE;
+     }
++    // keyball39_dash: nor the Achordion eager mod.
++    if (undecided_hold_tap->ach_eager && undecided_hold_tap->status == STATUS_UNDECIDED) {
++        return ZMK_EV_EVENT_BUBBLE;
++    }
+ 
+     // only key-up events will bubble through position_state_changed_listener
+     // if a undecided_hold_tap is active.
+@@ -839,7 +1174,7 @@ void behavior_hold_tap_timer_work_handler(struct k_work *item) {
+     if (hold_tap->work_is_cancelled) {
+         clear_hold_tap(hold_tap);
+     } else {
+-        decide_hold_tap(hold_tap, HT_TIMER_EVENT);
++        decide_hold_tap(hold_tap, HT_TIMER_EVENT, -1, k_uptime_get());
+     }
+ }
+ 
+@@ -870,6 +1205,7 @@ static int behavior_hold_tap_init(const struct device *dev) {
+         .hold_while_undecided_linger = DT_INST_PROP(n, hold_while_undecided_linger),               \
+         .retro_tap = DT_INST_PROP(n, retro_tap),                                                   \
+         .hold_trigger_on_release = DT_INST_PROP(n, hold_trigger_on_release),                       \
++        .achordion_timeout_ms = DT_INST_PROP(n, achordion_timeout_ms),                             \
+         .hold_trigger_key_positions = DT_INST_PROP(n, hold_trigger_key_positions),                 \
+         .hold_trigger_key_positions_len = DT_INST_PROP_LEN(n, hold_trigger_key_positions),         \
+     };                                                                                             \

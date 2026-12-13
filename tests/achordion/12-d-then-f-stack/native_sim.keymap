@@ -1,0 +1,16 @@
+#include <dt-bindings/zmk/keys.h>
+#include <behaviors.dtsi>
+#include <dt-bindings/zmk/kscan_mock.h>
+#include "../behavior_keymap.dtsi"
+
+/* D (Ctrl) held 300 ms, F held past its 170 ms term, then I -> Ctrl+Shift+I (same-hand mods stack; F is plain QMK while D is tracked) */
+&kscan {
+    events = <
+        ZMK_MOCK_PRESS(0,1,300) // D
+        ZMK_MOCK_PRESS(0,0,200) // F
+        ZMK_MOCK_PRESS(1,2,10) // I
+        ZMK_MOCK_RELEASE(1,2,10) // I
+        ZMK_MOCK_RELEASE(0,0,10) // F
+        ZMK_MOCK_RELEASE(0,1,10) // D
+    >;
+};

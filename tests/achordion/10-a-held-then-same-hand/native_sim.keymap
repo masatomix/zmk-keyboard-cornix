@@ -1,0 +1,14 @@
+#include <dt-bindings/zmk/keys.h>
+#include <behaviors.dtsi>
+#include <dt-bindings/zmk/kscan_mock.h>
+#include "../behavior_keymap.dtsi"
+
+/* A held 400 ms, then E (same hand) before the 1000 ms timeout -> ae */
+&kscan {
+    events = <
+        ZMK_MOCK_PRESS(1,1,400) // A
+        ZMK_MOCK_PRESS(1,0,10) // E
+        ZMK_MOCK_RELEASE(1,0,10) // E
+        ZMK_MOCK_RELEASE(1,1,10) // A
+    >;
+};

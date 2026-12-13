@@ -1,0 +1,12 @@
+#include <dt-bindings/zmk/keys.h>
+#include <behaviors.dtsi>
+#include <dt-bindings/zmk/kscan_mock.h>
+#include "../behavior_keymap.dtsi"
+
+/* J alone held 300 ms -> nothing typed, only RShift (QMK: released with no other key = hold press + release) */
+&kscan {
+    events = <
+        ZMK_MOCK_PRESS(0,2,300) // J
+        ZMK_MOCK_RELEASE(0,2,10) // J
+    >;
+};

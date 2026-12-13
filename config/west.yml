@@ -12,13 +12,20 @@ manifest:
       url-base: https://github.com/janpfischer
     - name: cormoran
       url-base: https://github.com/cormoran
+    - name: rafaelromao
+      url-base: https://github.com/rafaelromao
   projects:
+    # Pinned to the same commit as masatomix/keyball39_dash: patches/0001-hold-tap-achordion.patch is applied on top
+    # (.github/workflows/build.yml). After a bump, check that the patch still applies and the test job passes.
     - name: zmk
       remote: zmkfirmware
-      revision: main
-      clone-depth: 1
+      revision: 7626064e74f7be92592f90028d527ba7fd97a337
       import:
         file: app/west.yml
+    # JIS layer remembered per endpoint (BLE 0-4 / USB), same pin as keyball39_dash.
+    - name: zmk-persistent-layers
+      remote: rafaelromao
+      revision: d76fc22c07aaa4940079fece1fe0b4418f042e55
     - name: zmk-helpers
       remote: urob
       revision: main
